@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hanzoai/vfs/journal"
 )
@@ -160,6 +161,46 @@ func TestScrapFlushesOnRead(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "000000.seg")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestScrapWritebackIsAHint: journal/disk.go says Writeback asks the system to
+// start writing a range "without waiting and without any guarantee". A hint with
+// nothing held has no bytes to hand over, and a hint with a window behind it
+// must still leave every byte visible to the next sync. Run with -race.
+func TestScrapWritebackIsAHint(t *testing.T) {
+	d, _ := open(t, Options{Run: 1 << 20})
+	f, err := d.Create("000000.seg", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close(); d.Close() })
+
+	// A hint over a window that holds nothing. The journal sends this on every
+	// batch once it passes hintBytes, and the next flush has to survive it.
+	if err := f.Writeback(0, 4096); err != nil {
+		t.Fatalf("writeback on an empty window: %v", err)
+	}
+
+	// A hint over a window that holds bytes: it goes out behind them.
+	if _, err := f.WriteAt([]byte("hello"), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Writeback(4096, 5); err != nil {
+		t.Fatalf("writeback: %v", err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("sync after writeback: %v", err)
+	}
+	got := make([]byte, 5)
+	if _, err := f.ReadAt(got, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("read %q, want hello", got)
+	}
+	if s := d.Stats(); s.Bytes != 5 {
+		t.Fatalf("%d bytes reached the file, want 5", s.Bytes)
 	}
 }
 
@@ -382,5 +423,122 @@ func TestScrapHoldsAtMostTwoWindows(t *testing.T) {
 			t.Logf("peak held %d bytes over a %d-byte window; %d bytes written, %d on the media, %d still resident",
 				peak, tc.run, accepted, m.seen, accepted-int64(m.seen))
 		})
+	}
+}
+
+// slowMedia gives a file one write at a time, and only when the test hands it a
+// token. It is a media the writers can outrun, which is the case the hint has to
+// survive without making a writer wait.
+type slowMedia struct {
+	gate chan struct{} // one token per write the media will take
+	mu   sync.Mutex
+	seen int64
+}
+
+func (m *slowMedia) List() ([]string, error)                    { return nil, nil }
+func (m *slowMedia) Remove(string) error                        { return nil }
+func (m *slowMedia) Close() error                               { return nil }
+func (m *slowMedia) Create(string, int64) (journal.File, error) { return &slowFile{m: m}, nil }
+func (m *slowMedia) Open(string) (journal.File, error)          { return &slowFile{m: m}, nil }
+
+func (m *slowMedia) taken() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.seen
+}
+
+type slowFile struct{ m *slowMedia }
+
+func (f *slowFile) ReadAt(p []byte, off int64) (int, error) { return len(p), nil }
+func (f *slowFile) Writeback(int64, int64) error            { return nil }
+func (f *slowFile) Sync() error                             { return nil }
+func (f *slowFile) Size() int64                             { return 0 }
+func (f *slowFile) Close() error                            { return nil }
+
+func (f *slowFile) WriteAt(p []byte, off int64) (int, error) {
+	<-f.m.gate
+	f.m.mu.Lock()
+	f.m.seen += int64(len(p))
+	f.m.mu.Unlock()
+	return len(p), nil
+}
+
+// TestScrapWritebackDoesNotWaitForTheMedia: journal/disk.go asks for a hint,
+// "without waiting and without any guarantee", so a Writeback must return while
+// the media is still busy with the bytes before it — that wait is the sync path
+// it was moved off. The sync that needs the bytes is the one that waits. Run
+// with -race.
+func TestScrapWritebackDoesNotWaitForTheMedia(t *testing.T) {
+	m := &slowMedia{gate: make(chan struct{})}
+	d := New(m, Options{Run: 1024})
+	f, err := d.Create("000000.seg", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The media takes nothing for the rest of the test unless a token is handed
+	// over, so anything that returns has done so without it.
+	defer func() {
+		for range 4 {
+			select {
+			case m.gate <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	if _, err := f.WriteAt(make([]byte, 64), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.taken(); got != 0 {
+		t.Fatalf("%d bytes reached the media with nothing to close the window", got)
+	}
+
+	hinted := make(chan error, 1)
+	go func() { hinted <- f.Writeback(0, 64) }()
+	select {
+	case err := <-hinted:
+		if err != nil {
+			t.Fatalf("writeback: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Writeback waited for a media that takes nothing: it is not a hint")
+	}
+
+	// The hint took the window out; the bytes are the drainer's now, and the
+	// media has still taken nothing. Stats.Bytes is not asserted here: the
+	// drainer books the bytes when it issues the write, which under -race can
+	// happen before it blocks inside the media, and that ordering is not the
+	// property under test.
+	if got := m.taken(); got != 0 {
+		t.Fatalf("%d bytes reached the media before the media was let go", got)
+	}
+
+	// The sync is the call that must wait, because it is the one that promises
+	// durability for those 64 bytes.
+	synced := make(chan error, 1)
+	go func() { synced <- f.Sync() }()
+	select {
+	case err := <-synced:
+		t.Fatalf("Sync returned with %v before the media took the window", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	m.gate <- struct{}{}
+	select {
+	case err := <-synced:
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Sync never returned after the media moved")
+	}
+	if got := m.taken(); got != 64 {
+		t.Fatalf("the media saw %d bytes, want 64", got)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("disk close: %v", err)
 	}
 }

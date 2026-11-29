@@ -44,6 +44,9 @@ import (
 	"github.com/hanzoai/vfs/journal"
 )
 
+// errStopped is returned by a write that arrives after the file was closed.
+var errStopped = io.ErrClosedPipe
+
 // PageSize is the page the counters round writes out to. 4 KiB is the unit every
 // SSD in reach reports for a write that cannot be merged into the one before it.
 const PageSize = 4096
@@ -173,6 +176,7 @@ func (d *Disk) Close() error {
 		f.mu.Lock()
 		err := f.flushLocked()
 		f.mu.Unlock()
+		f.stop()
 		if err != nil {
 			return err
 		}
@@ -199,7 +203,8 @@ func (d *Disk) Open(name string) (journal.File, error) {
 }
 
 func (d *Disk) track(f journal.File) *file {
-	w := &file{File: f, d: d, off: -1}
+	w := &file{File: f, d: d, off: -1, qfin: make(chan struct{})}
+	w.qcv = sync.NewCond(&w.qmu)
 	d.live.Lock()
 	d.files = append(d.files, w)
 	d.live.Unlock()
@@ -235,8 +240,31 @@ func pages(off, n, p int64) uint64 {
 	return uint64((off+n+p-1)/p - off/p)
 }
 
+// jobk is what a queued job owes the media.
+type jobk uint8
+
+const (
+	jobWrite   jobk = iota // write p at off
+	jobHint                // forward Writeback(off, n) once the writes before it landed
+	jobBarrier             // report when the writes before it landed
+)
+
+// job is one item the drainer owes the media.
+type job struct {
+	k      jobk
+	off, n int64
+	p      []byte
+	done   chan error // nil when nobody waits for the result
+}
+
 // file is one segment file. Its window holds the bytes of the last small write
 // until something needs them on the file.
+//
+// What does not have to land before a call returns goes through q to a goroutine
+// that owns every write to the media. That is what makes Writeback a hint: it
+// takes the window out of the writer's path and asks the drainer to forward the
+// hint behind it, so a later Sync finds the bytes already written instead of
+// writing them itself and then waiting for the drive.
 type file struct {
 	journal.File
 	d *Disk
@@ -244,7 +272,21 @@ type file struct {
 	mu  sync.Mutex
 	run []byte // buffered bytes; len(run) == 0 when nothing is held
 	off int64  // offset of run[0]; -1 when nothing is held
+
+	qmu  sync.Mutex
+	qcv  *sync.Cond
+	q    []job // writes and hints, in the order they must reach the media
+	qout int   // windows queued and not yet handed to the media
+	qerr error // the first failure, reported by every later call
+	qgo  bool  // the drainer is running
+	qend bool  // no more jobs: the file is closed
+	qfin chan struct{}
 }
+
+// maxOutstanding is how many windows may be queued for the media before a
+// writer is made to wait for room. The window keeps the memory bound it had
+// when every flush was synchronous: what is held plus what is in flight.
+const maxOutstanding = 2
 
 // WriteAt writes all of p, or returns an error.
 func (f *file) WriteAt(p []byte, off int64) (int, error) {
@@ -287,25 +329,171 @@ func (f *file) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-// emit is one write to the file, counted.
+// emit is one write to the file, in the caller. It is the path used when the
+// drainer is not the one writing: no window to take out, no queue to wait on.
+// Caller holds mu.
 func (f *file) emit(off int64, p []byte) (int, error) {
 	f.d.count(off, int64(len(p)))
 	return f.File.WriteAt(p, off)
 }
 
-// flushLocked writes the window, if it holds anything. Caller holds mu.
-func (f *file) flushLocked() error {
+// waitLocked queues a barrier and waits for the writes before it. It returns the
+// first error the drainer met, so a failed write is reported to whoever next
+// needs the media. Caller holds mu.
+func (f *file) waitLocked() error {
+	f.qmu.Lock()
+	if f.qend || !f.qgo {
+		// The drainer is gone, or nothing was ever queued: the only writes are
+		// the ones emit made, and there is nothing to wait for.
+		err := f.qerr
+		f.qmu.Unlock()
+		return err
+	}
+	done := make(chan error, 1)
+	f.q = append(f.q, job{k: jobBarrier, done: done})
+	f.qcv.Signal()
+	f.qmu.Unlock()
+	return <-done
+}
+
+// kickLocked starts the drainer if it has not started yet, so that anything
+// appended to q has someone to take it out. Caller holds qmu.
+func (f *file) kickLocked() {
+	if f.qgo {
+		return
+	}
+	f.qgo = true
+	go f.drain()
+}
+
+// detachLocked takes the window out and hands it to the drainer. The bytes are
+// on their way; nothing here waits for them, which is the whole point: the
+// caller that asked for the drain keeps writing while the media takes them.
+// Caller holds mu.
+func (f *file) detachLocked() {
 	if len(f.run) == 0 {
 		f.off = -1
-		return nil
+		return
 	}
-	n, err := f.emit(f.off, f.run)
-	if err == nil && n != len(f.run) {
-		err = io.ErrShortWrite
+	f.qmu.Lock()
+	if f.qend {
+		// The drainer is gone: nothing will take the window, so the write has to
+		// happen here. stop() only runs once the queue is empty, so this cannot
+		// put a window ahead of bytes that are still on their way.
+		off, run := f.off, f.run
+		f.run, f.off = nil, -1
+		f.d.flushed.Add(1)
+		f.qmu.Unlock()
+		f.emit(off, run)
+		return
 	}
-	f.run, f.off = f.run[:0], -1
+	f.kickLocked()
+	// A writer that detaches faster than the media takes the windows would grow
+	// q without bound. Waiting for room before taking another window keeps the
+	// layer's footprint where it was when every flush was synchronous; the wait
+	// is only reached when the media is slower than the writers.
+	for f.qout >= maxOutstanding && !f.qend {
+		f.qcv.Wait()
+	}
+	if f.qend {
+		off, run := f.off, f.run
+		f.run, f.off = nil, -1
+		f.d.flushed.Add(1)
+		f.qmu.Unlock()
+		f.emit(off, run)
+		return
+	}
+	off, run := f.off, f.run
+	f.run, f.off = nil, -1
 	f.d.flushed.Add(1)
-	return err
+	f.qout++
+	f.q = append(f.q, job{k: jobWrite, off: off, p: run})
+	f.qcv.Signal()
+	f.qmu.Unlock()
+}
+
+// flushLocked takes the window out and waits until everything queued before it
+// reached the media, so a reader or a Sync sees every byte the journal wrote.
+// Caller holds mu.
+func (f *file) flushLocked() error {
+	f.detachLocked()
+	return f.waitLocked()
+}
+
+// drain writes what it is handed, in the order it was handed, and reports the
+// first failure. It takes no lock the writers need, so a slow media costs the
+// writers nothing until they ask for the bytes.
+func (f *file) drain() {
+	for {
+		f.qmu.Lock()
+		for len(f.q) == 0 && !f.qend {
+			f.qcv.Wait()
+		}
+		if len(f.q) == 0 {
+			f.qmu.Unlock()
+			close(f.qfin)
+			return
+		}
+		j := f.q[0]
+		f.q[0] = job{}
+		f.q = f.q[1:]
+		f.qmu.Unlock()
+
+		var err error
+		switch j.k {
+		case jobHint:
+			// Forwarded after the write before it reached the media, so the
+			// operating system is asked about bytes it already has.
+			err = f.File.Writeback(j.off, j.n)
+		case jobWrite:
+			f.d.count(j.off, int64(len(j.p)))
+			var n int
+			if n, err = f.File.WriteAt(j.p, j.off); err == nil && n != len(j.p) {
+				err = io.ErrShortWrite
+			}
+		}
+		if j.k == jobWrite {
+			f.qmu.Lock()
+			// The room this window took is free as soon as it is written, which
+			// is what a writer waiting in detachLocked waits for.
+			f.qout--
+			if err != nil && f.qerr == nil {
+				f.qerr = err
+			}
+			// Wake the writers waiting for room, whether the write worked or the
+			// media has stopped: neither may wait for a drainer that is done.
+			f.qcv.Broadcast()
+			f.qmu.Unlock()
+		} else if err != nil {
+			f.qmu.Lock()
+			if f.qerr == nil {
+				f.qerr = err
+			}
+			f.qcv.Broadcast()
+			f.qmu.Unlock()
+		}
+		if j.done != nil {
+			j.done <- err
+		}
+	}
+}
+
+// stop ends the drainer once the jobs it holds are written. It is idempotent.
+func (f *file) stop() {
+	f.qmu.Lock()
+	if f.qend {
+		f.qmu.Unlock()
+		return
+	}
+	f.qend = true
+	started := f.qgo
+	f.qcv.Broadcast()
+	f.qmu.Unlock()
+	if !started {
+		close(f.qfin)
+		return
+	}
+	<-f.qfin
 }
 
 // ReadAt reads the file. Anything the window still holds is written first: a
@@ -320,15 +508,26 @@ func (f *file) ReadAt(p []byte, off int64) (int, error) {
 	return f.File.ReadAt(p, off)
 }
 
-// Writeback asks the system to start writing a range out, after the bytes that
-// range covers have reached the file.
+// Writeback asks the system to start writing a range out. The window goes out
+// ahead of it through the drainer and the hint is forwarded behind the window,
+// so the call costs the writer no media write: it is the hint journal/disk.go
+// says it is, "without waiting and without any guarantee".
 func (f *file) Writeback(off, n int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.flushLocked(); err != nil {
+	f.detachLocked()
+
+	f.qmu.Lock()
+	if f.qerr != nil || f.qend {
+		err := f.qerr
+		f.qmu.Unlock()
 		return err
 	}
-	return f.File.Writeback(off, n)
+	f.kickLocked()
+	f.q = append(f.q, job{k: jobHint, off: off, n: n})
+	f.qcv.Signal()
+	f.qmu.Unlock()
+	return nil
 }
 
 // Sync makes what the journal wrote durable, which includes the window.
@@ -347,8 +546,9 @@ func (f *file) Size() int64 { return f.File.Size() }
 // Close writes the window, then closes the file.
 func (f *file) Close() error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	err := f.flushLocked()
+	f.mu.Unlock()
+	f.stop()
 	if cerr := f.File.Close(); err == nil {
 		err = cerr
 	}

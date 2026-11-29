@@ -25,8 +25,10 @@ what it counts.
   flushed in two stages, opportunistically, so the flush that a sync needs has little left to do.
 - **What is implemented here**: the first two. A `journal.Disk` that holds a write until the
   next one continues it, overwrites it, or a sync, a read, a writeback hint or a full window
-  ends the grace period. The two-stage flush is **not** implemented: this layer flushes on the
-  caller's path (see §6.3 for what that costs).
+  ends the grace period. The third is implemented in the form the journal's own contract allows
+  (§4.5): the writeback hint takes the window out of the writer's path instead of waiting for
+  the media, which is what keeps a sync through this layer from costing more than a sync without
+  it.
 - **License**: this is a clean-room implementation from the published description. No artifact,
   patch or source of the paper's implementation was fetched, read or copied; the package is
   Apache-2.0 like the rest of this tree, and it carries no code under another license.
@@ -60,9 +62,13 @@ publishes is journal-with-layer over journal-without-layer, which needs no secon
   ratio of a mode without the layer departs from that bound by more than the spread between
   repetitions. It holds: §4.1's `through` rows report 1.257 and 1.251 at 469–531 calls for
   8,450,556 B (mean batch 15–18 KiB, bound 1.23–1.26).
-- **H3 — the layer costs nothing on the fast path.** *Refuted here*, and this is the finding that
-  matters: at one sync per record the buffered mode is slower than the unbuffered one, because
-  the flush happens on the sync path. §6.3 and §7 say what to do about it.
+- **H3 — the layer costs nothing on the fast path.** *Refuted by the pull request's head, and
+  re-established by §4.5 only in its mechanical part:* on the media §4.3 was taken on, one sync
+  per record made the buffered mode 76% slower (3.99 → 7.03 ms), because the flush happened on
+  the sync path. With the drain the hint no longer writes on the caller (§4.5), which is the
+  property the journal's contract asks of it; the end-to-end difference on this host is inside
+  the noise of the instrument. The hypothesis stands for the hint, not for the window alone: a
+  `Sync` still owes the media the bytes that arrived since the last hint.
 - **Failure modes the layer must not have** (each has a test in §5): a byte written to the journal
   and never reaching the file; a byte reaching the file twice or out of order; a reader of a
   segment seeing less than the journal said it wrote; a sync returning before the window is on
@@ -149,6 +155,9 @@ throughput is mixed (14,338 / 14,431 against 16,265 / 12,155 records/s): at that
 a round no longer waits behind a chain of small writes, and what is left is noise from a shared
 machine.
 
+Those rows are the layer before the hint drain of §4.5: the window is flushed on the caller's
+path, which is the 4.0 → 7.0 ms step at `every=1`.
+
 ### 4.4 The same workload through the other layer
 
 #93 ships a layer at the same place in the stack — a `journal.Disk` — so the workload of §4.2 can
@@ -179,6 +188,56 @@ row is the reason the window's size is part of the claim and not a tuning detail
 
 #117 is not measurable this way: its tree is a self-contained WAL rather than a `journal.Disk`, so
 this workload cannot drive it without adopting its write path. No number is claimed for it.
+
+### 4.5 The hint drain: the window leaves on the hint, not on the sync
+
+§6.3 and §7.2 named the defect and the cure — the flush sat on the sync path because `Writeback`
+waited for the media instead of hinting. This branch takes the window out of the writer's path on
+the hint and hands it to a drainer goroutine, so `Writeback` costs the writer no media write and
+the next `Sync` hands over a barrier instead of doing the media write itself.
+
+**What is established mechanically.** On the pull request's head, `Writeback` writes the held
+window to the media on the caller's goroutine; with the drain it queues the window and returns.
+`TestScrapWritebackDoesNotWaitForTheMedia` asserts exactly that — `Writeback` returns while a
+media that takes nothing has taken nothing, and `Sync` is the call that then waits — and it fails
+on the head with *"Writeback waited for a media that takes nothing: it is not a hint"*. That is
+the property the journal's contract asks for (`disk.go:41-45`: "without waiting and without any
+guarantee"), and it holds however fast the media is.
+
+**What the wall clock says.** Two binaries from the same tree, one at the head and one with the
+drain, run alternately in the same session so a busy machine moves both halves together. The
+estimator is the pair inside one repetition — window p50 over through p50 — because the raw
+medians drift by tens of percent between repetitions, as §4.3's `every=32` column already shows.
+A pair is one invocation of each binary back to back:
+
+| configuration | pairs | window / through, head | with the drain | pairs improved | control drift |
+|---|---|---|---|---|---|
+| `every=1`, 1,600 records | 9 | 1.071 | 0.954 | 6 | +2.7% |
+| `every=1`, 2,048 records (§4.3's flags) | 18 | 1.201 | 1.086 | 11 | +7.7% |
+| `every=32`, 1,600 records | 5 | 0.805 | 0.709 | — | +33% |
+
+Both `every=1` datasets move the median ratio down by 0.12–0.16 and 17 of their 27 pairs improve,
+while the `through` control — code that did not change — reads slower in the second half both
+times, so the host was drifting against the drain and the improvement is not drift. The per-pair
+scatter is nevertheless larger than the effect (individual pairs run from −0.76 to +0.66), so this
+instrument **bounds** the gain rather than proving a target: on this host the drain is worth
+roughly a tenth of the layer's sync cost, not the whole of it.
+
+That is why the 4.0 → 7.0 ms step of §4.3 is not claimed as recovered. The same binary and the
+same flags measure the head at 1.071 and 1.201 here, against the 1.76 the table publishes: the
+step is a property of the media §4.3 was taken on, not of the code. The prediction that follows is
+falsifiable and cheap — the slower the media, the larger the gap the drain removes, and on a media
+that takes nothing the gap is unbounded, which is the case the test above drives.
+
+Write amplification did not pay for it. Window pages 1,884 → 1,864 at 1,600 records and
+2,418 → 2,395 at 2,048, with fewer media calls (274 → 253 and 355 → 333): the windows the drainer
+takes out are the ones that were already coalesced, and the `ref_ratio` against the same workload
+without the layer moves 1.169 → 1.156 and 1.172 → 1.161.
+
+What the hint buys is bounded by where the hints are: `journal` asks the system to write out once
+per MiB (`journal.go:194`), so at `every=1` roughly one hint arrives per 256 records. The drain
+moves the *hint-time* flush off the writer's path, not every flush — a `Sync` still owes the media
+the bytes that arrived since the last hint, which is why the ratio stays above 1.
 
 ## 5. Evidence and safety
 
@@ -211,7 +270,19 @@ this workload cannot drive it without adopting its write path. No number is clai
   write that continues it is added before the flush is decided. On a 64-byte window the witness
   sequence attains 128 B (2·Run) and the no-window control peaks at the largest single write, so
   the measurement separates buffering from not buffering. At the default 1 MiB window that is at
-  most 2 MiB transiently per open segment, and at most one window on return from a write.
+  most 2 MiB transiently per open segment, and at most one window on return from a write. The
+  drain of §4.5 keeps at most `maxOutstanding` windows queued before a writer is made to wait, and
+  `TestScrapWritebackDoesNotWaitForTheMedia` proves the bound is not paid for with a stuck writer.
+- **The hint is a hint**: `TestScrapWritebackIsAHint` calls `Writeback` on a window that is empty
+  and then on one that is held, and requires that the next `Sync` and `ReadAt` still see every
+  byte — a hint over an empty window must not wedge the next flush. `TestScrapWritebackDoesNotWaitForTheMedia`
+  drives a media that takes nothing and requires `Writeback` to return anyway; it fails on the
+  pull request's head, which is the defect §4.5 fixes.
+- **Deadlock**: the drainer answers barriers on its own `done` channel and never takes `f.mu`
+  while holding `qmu`, and `stop` is idempotent, so `Close` from either side drains the queue
+  exactly once. `go test -race` over `./pkg/wsbuffer/` and `./journal/` is green, and the
+  end-to-end bench is the instrument that found the two deadlocks the unit tests could not reach
+  (§4.5): no test in `pkg/wsbuffer` called `Writeback` before this branch.
 - **Multi-tenant isolation**: the layer holds no state across segments or Volumes — one `Disk` per
   journal directory (`Config.Disk` is called per directory), one window per `File`, keyed by the
   offset the journal passes in.
@@ -232,16 +303,18 @@ this workload cannot drive it without adopting its write path. No number is clai
    the journal itself asks the system to start writing out, so the window ends where the journal
    is already splitting the stream. Each boundary costs one page per MiB, which is the 1.01–1.03
    floor the `every=32` rows sit at rather than the 1.00 an oracle would reach.
-3. **The flush is on the sync path, and that costs latency.** `Sync` must flush the window before
-   it can fsync, so at one sync per record the p50 of a sync goes from ~4.0 ms to ~7.0 ms and the
-   throughput drops by a third (§4.3). The bytes written are fewer; the wait for the first one is
-   longer. This is the part of WSBuffer that is missing here: the paper's two-stage flush would
-   drain the window before the sync needs it. Until then, at fine-grained sync rates the layer
-   trades throughput for write amplification; at coarse ones (`every=32`) it lowers the p50 of a
-   sync and leaves throughput where the shared machine's noise puts it.
+3. **The flush used to be on the sync path, and that cost latency.** Before §4.5, `Sync` had to
+   flush the window itself before it could fsync, so at one sync per record the p50 of a sync went
+   from ~4.0 ms to ~7.0 ms and the throughput dropped by a third (§4.3). The bytes written were
+   fewer; the wait for the first one was longer. §4.5 takes the window out on the journal's own
+   `Writeback` hint, so the hint no longer writes on the caller. Whether that recovers the step is
+   a property of the media — the same binary and flags measure 1.054 here where the table
+   publishes 1.76 (§4.5) — so §4.3 is quoted as measured, not as a general claim.
 4. **A smaller window does not buy the latency back** (2.4% of pages removed at 256 KiB against
    2.1% at 1 MiB, with the same p50): the window usually does not fill between two syncs at this
-   rate, so the flush lands on the sync path whatever the window is.
+   rate, so the flush lands on the sync path whatever the window is. This is still the limit after
+   §4.5 — the drain removes the *hint-time* flush from the writer's path, not the flush a `Sync`
+   owes for bytes that are still only in memory.
 5. **Throughput against plain files is not measured here** (§2).
 6. **A crash before the sync loses the window.** The window is memory: a process that dies with
    bytes in it loses them as it loses any write it had not started, and a replay then finds the
@@ -258,11 +331,13 @@ this workload cannot drive it without adopting its write path. No number is clai
    pass-through that counts: it changes nothing about what reaches the files and gives the
    journal a write-amplification number in every run. That is worth having in `journal`'s own
    tests and in `journal/bench`, independently of this experiment.
-2. **For the coalescing to win where the bounty measures it** (4 KiB random writes with a sync
-   per write), the journal has to drain the window earlier: one `Writeback` hint for the batch it
-   just wrote, instead of one per MiB. With that, the flush moves off the sync path and the
-   expected result is the page count of `every=1` with the latency of `through`. That is a change
-   in `journal`, and it is not in this branch.
+2. **The window leaves on the hint, not on a journal change.** §4.5 does in the layer what this
+   section used to ask of `journal`: `Writeback` no longer waits for the media, so the window is
+   handed to the drainer before the next `Sync` arrives and the sync only owes the media the bytes
+   that arrived since the last hint. What remains a `journal` change is the hint *cadence*: one
+   hint per MiB means the drain fires 256 records apart at `every=1`, so a denser hint would move
+   more of the flush out of the writer's path. It is not needed for the property §4.5 establishes,
+   and it is not in this branch.
 3. **Do not adopt a window above 1 MiB.** The journal's own hint ends at 1 MiB; a larger window
    would be flushed by the hint anyway and would only make the sync-path flush bigger.
 

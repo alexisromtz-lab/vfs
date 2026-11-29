@@ -154,6 +154,7 @@ type Volume struct {
 	fence  *fence.Store
 	cfg    Config
 	round  uint64 // 0 when read-only
+	place  string // cfg.Backend.String(): what the Head and this node's journals are bound to
 	t      *tree
 	record int // the most bytes of a write one journal record holds
 	mem    *Budget
@@ -234,6 +235,7 @@ func newVolume(cfg Config) *Volume {
 		c:          cfg.Cipher,
 		fence:      fence.New(cfg.Backend, maxHead),
 		cfg:        cfg,
+		place:      cfg.Backend.String(),
 		t:          newTree(sh, [32]byte{}),
 		chunks:     newLRU[chunkID, []byte](cfg.Cache / 2),
 		work:       newWorkers(cfg.Workers),
@@ -1216,7 +1218,13 @@ func (v *Volume) mount(ctx context.Context, recorded uint64) error {
 // replayRound reads back the journal of the Round that owned the Volume before this one,
 // if this node has it, and publishes it under this Round.
 func (v *Volume) replayRound(ctx context.Context, recorded uint64) error {
-	at := journalPlaces(v.cfg.Journal, v.id, recorded)
+	name := v.journalOf(recorded)
+	if !exists(name.at.end) && !exists(name.at.dir) {
+		if old := v.legacyJournalOf(recorded); exists(old.at.end) || exists(old.at.dir) {
+			name = old // left by a build before journals were bound to their place
+		}
+	}
+	at := name.at
 	if _, err := os.Stat(at.end); err == nil {
 		return removeAll(at) // it ended with everything published
 	}
@@ -1225,7 +1233,7 @@ func (v *Volume) replayRound(ctx context.Context, recorded uint64) error {
 		v.recovery.Why = fmt.Sprintf("this node has no journal of round %d, which owned the volume last: changes it acknowledged and had not published are not here, and are lost if its node is gone", recorded)
 		return nil
 	}
-	l, err := v.openLedger(recorded, v.head.Journal)
+	l, err := v.openLedger(name, recorded, v.head.Journal)
 	switch {
 	case errors.Is(err, journal.ErrLocked):
 		// The owner before this one is still running on this node, and its journal is its
@@ -1275,6 +1283,11 @@ func (v *Volume) replayRound(ctx context.Context, recorded uint64) error {
 		return err
 	}
 	return removeAll(at)
+}
+
+func exists(name string) bool {
+	_, err := os.Stat(name)
+	return err == nil
 }
 
 func removeAll(at places) error {

@@ -175,8 +175,8 @@ func (d *Disk) Close() error {
 	for _, f := range files {
 		f.mu.Lock()
 		err := f.flushLocked()
-		f.mu.Unlock()
 		f.stop()
+		f.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -269,9 +269,10 @@ type file struct {
 	journal.File
 	d *Disk
 
-	mu  sync.Mutex
-	run []byte // buffered bytes; len(run) == 0 when nothing is held
-	off int64  // offset of run[0]; -1 when nothing is held
+	mu     sync.Mutex
+	run    []byte // buffered bytes; len(run) == 0 when nothing is held
+	off    int64  // offset of run[0]; -1 when nothing is held
+	closed bool
 
 	qmu  sync.Mutex
 	qcv  *sync.Cond
@@ -295,6 +296,9 @@ func (f *file) WriteAt(p []byte, off int64) (int, error) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return 0, errStopped
+	}
 	w := f.d.opt.window()
 	if w <= 0 || len(p) > w {
 		if err := f.flushLocked(); err != nil {
@@ -443,16 +447,15 @@ func (f *file) drain() {
 		switch j.k {
 		case jobHint:
 			// Forwarded after the write before it reached the media, so the
-			// operating system is asked about bytes it already has.
-			err = f.File.Writeback(j.off, j.n)
+			// operating system is asked about bytes it already has. Advisory:
+			// if the hint fails Sync still does the work, so it never sets qerr.
+			_ = f.File.Writeback(j.off, j.n)
 		case jobWrite:
 			f.d.count(j.off, int64(len(j.p)))
 			var n int
 			if n, err = f.File.WriteAt(j.p, j.off); err == nil && n != len(j.p) {
 				err = io.ErrShortWrite
 			}
-		}
-		if j.k == jobWrite {
 			f.qmu.Lock()
 			// The room this window took is free as soon as it is written, which
 			// is what a writer waiting in detachLocked waits for.
@@ -464,12 +467,9 @@ func (f *file) drain() {
 			// media has stopped: neither may wait for a drainer that is done.
 			f.qcv.Broadcast()
 			f.qmu.Unlock()
-		} else if err != nil {
+		case jobBarrier:
 			f.qmu.Lock()
-			if f.qerr == nil {
-				f.qerr = err
-			}
-			f.qcv.Broadcast()
+			err = f.qerr
 			f.qmu.Unlock()
 		}
 		if j.done != nil {
@@ -546,8 +546,12 @@ func (f *file) Size() int64 { return f.File.Size() }
 // Close writes the window, then closes the file.
 func (f *file) Close() error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil
+	}
+	f.closed = true
 	err := f.flushLocked()
-	f.mu.Unlock()
 	f.stop()
 	if cerr := f.File.Close(); err == nil {
 		err = cerr

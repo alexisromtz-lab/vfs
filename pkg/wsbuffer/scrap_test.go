@@ -6,6 +6,7 @@
 package wsbuffer
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -540,5 +541,77 @@ func TestScrapWritebackDoesNotWaitForTheMedia(t *testing.T) {
 	}
 	if err := d.Close(); err != nil {
 		t.Fatalf("disk close: %v", err)
+	}
+}
+
+type errMedia struct {
+	writeErr error
+	hintErr  error
+}
+
+func (m *errMedia) List() ([]string, error)                    { return nil, nil }
+func (m *errMedia) Remove(string) error                        { return nil }
+func (m *errMedia) Close() error                               { return nil }
+func (m *errMedia) Create(string, int64) (journal.File, error) { return &errFile{m: m}, nil }
+func (m *errMedia) Open(string) (journal.File, error)          { return &errFile{m: m}, nil }
+
+type errFile struct{ m *errMedia }
+
+func (f *errFile) ReadAt(p []byte, off int64) (int, error) { return len(p), nil }
+func (f *errFile) Sync() error                             { return nil }
+func (f *errFile) Size() int64                             { return 0 }
+func (f *errFile) Close() error                            { return nil }
+func (f *errFile) Writeback(int64, int64) error            { return f.m.hintErr }
+func (f *errFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.m.writeErr != nil {
+		return 0, f.m.writeErr
+	}
+	return len(p), nil
+}
+
+// TestScrapSyncReportsAsyncWriteFailure: when a window detached by Writeback
+// fails in the background drainer, the following Sync must report that error
+// rather than acknowledging durability over lost bytes.
+func TestScrapSyncReportsAsyncWriteFailure(t *testing.T) {
+	want := errors.New("disk full")
+	d := New(&errMedia{writeErr: want}, Options{Run: 1024})
+	f, err := d.Create("000000.seg", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("unwritten"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Writeback(0, 9)
+	if err := f.Sync(); !errors.Is(err, want) {
+		t.Fatalf("Sync after failed async WriteAt = %v, want %v", err, want)
+	}
+	if err := f.Close(); !errors.Is(err, want) {
+		t.Fatalf("Close after failed async WriteAt = %v, want %v", err, want)
+	}
+	if _, err := f.WriteAt([]byte("after close"), 0); !errors.Is(err, errStopped) {
+		t.Fatalf("WriteAt after Close = %v, want %v", err, errStopped)
+	}
+}
+
+// TestScrapAdvisoryHintFailureDoesNotPoisonSync: Writeback is advisory
+// (journal/pipeline.go ignores its return value), so an unsupported hint on the
+// underlying file must not poison subsequent Sync calls.
+func TestScrapAdvisoryHintFailureDoesNotPoisonSync(t *testing.T) {
+	d := New(&errMedia{hintErr: errors.New("ENOSYS")}, Options{Run: 1024})
+	f, err := d.Create("000000.seg", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	defer f.Close()
+	if _, err := f.WriteAt([]byte("durable"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Writeback(0, 7); err != nil {
+		t.Fatalf("Writeback: %v", err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatalf("Sync poisoned by advisory Writeback failure: %v", err)
 	}
 }
